@@ -3,7 +3,11 @@
 
 All sources render the same 16-bar section at ~139.9 BPM. The renders differ
 only in how much reverb tail they carry past the bar-16 loop point, and the
-1-bar source (untitleeed) carries a little encoder padding at each end.
+4-bar source (untitleeed) carries a little encoder padding at each end.
+
+FLEX enters a bar and a half in (its onsets sit on the same 140 BPM beat grid,
+so that lead silence is arrangement, not an offset) and is handled exactly like
+the rest: cut to L, tail folded.
 
 So the shared loop length L is built from the bar grid instead of from "the
 longest file":
@@ -14,18 +18,23 @@ longest file":
     tail (audio past the loop point) is FOLDED back onto the start, which is
     what a real 16-bar repeat sounds like: the reverb keeps ringing.
 
+There is deliberately NO fade at the loop point: the tail fold already makes
+sample L-1 flow into sample 0 the way the arrangement does, so a fade would
+only punch an audible hole once per loop - the one thing that makes a repeat
+noticeable.
+
 Output: lossless FLAC masters + 320 kbps CBR MP3, and a mixdown of all of them
 at the same length (fixed gain only, no limiter).
 """
 import array, math, os, subprocess, tempfile
 
 SR = 44100
-SRC = ["daHornet_2.wav", "GMS_2.wav", "PoiZone_2.wav", "Whistle_2.wav", "untitleeed.mp3"]
+SRC = ["daHornet_2.wav", "GMS_2.wav", "PoiZone_2.wav", "Whistle_2.wav",
+       "FLEX_4.wav", "untitleeed.mp3"]
 OUT = "loops"
 TEMPO = 140.0         # BPM of the source project (~140.0 measured from the renders)
 BARS = 16             # loop length in 4/4 bars
-FADE = 0.010          # loop-point fade, seconds
-PEAK_TARGET = -1.0    # dBFS for the mixdown
+PEAK_TARGET = -6.0    # dBFS for the mixdown; every stem gets the same cut
 LEAD_GATE = -60.0     # dBFS: padding quieter than this at the very start is trimmed
 TAIL_GATE = -70.0     # dBFS: ditto at the very end
 
@@ -103,27 +112,29 @@ for name, src in sources:
     else:
         out = array.array("h", src) + array.array("h", bytes((L - n) * 4))
         note = f"padded {(L - n) / SR:.3f}s"
-    # Loop-point fade so the wrap itself cannot click.
-    F = int(FADE * SR)
-    for i in range(F):
-        g = 0.5 + 0.5 * math.cos(math.pi * (i / (F - 1))) if F > 1 else 0.0
-        k = (L - F + i) * 2
-        out[k] = int(out[k] * g)
-        out[k + 1] = int(out[k + 1] * g)
     built.append((name, out))
     print(f"  {name:12s} {n / SR:8.4f}s -> {note}")
 
-# Mixdown: plain sum, then one fixed gain to PEAK_TARGET (no dynamics processing).
+# Level: one fixed gain for the whole set, sized so the mixdown peaks at
+# PEAK_TARGET (no dynamics processing - that was reading as "compressed").
+# The sum is accumulated at 32-bit so nothing clips before the gain is applied.
+wide = array.array("i", bytes(L * 8))
+for _, a in built:
+    for i, v in enumerate(a):
+        wide[i] += v
+raw_peak = max(abs(v) for v in wide) or 1
+gain = (32767.0 * 10 ** (PEAK_TARGET / 20.0)) / raw_peak
+for _, a in built:
+    for i, v in enumerate(a):
+        a[i] = clip(int(round(v * gain)))
 total = array.array("h", bytes(L * 4))
 for _, a in built:
     for i, v in enumerate(a):
         total[i] = clip(total[i] + v)
-peak = max(abs(v) for v in total) or 1
-gain = (32767.0 * 10 ** (PEAK_TARGET / 20.0)) / peak
-for i, v in enumerate(total):
-    total[i] = int(v * gain)
-print(f"mixdown raw peak {20 * math.log10(peak / 32768):.2f} dBFS, fixed gain "
-      f"{20 * math.log10(gain):+.2f} dB -> {PEAK_TARGET} dBFS")
+mix_peak = max(abs(v) for v in total) or 1
+print(f"mixdown raw peak {20 * math.log10(raw_peak / 32768):.2f} dBFS, "
+      f"gain {20 * math.log10(gain):+.2f} dB on every stem -> mixdown "
+      f"{20 * math.log10(mix_peak / 32768):.2f} dBFS")
 
 
 def encode(samples, flac_path, mp3_path):
