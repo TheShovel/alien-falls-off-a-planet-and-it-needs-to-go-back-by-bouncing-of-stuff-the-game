@@ -53096,18 +53096,12 @@ class RenderWebGL extends EventEmitter {
       const uniforms = {};
       if (!this.renderOffscreen && drawable.uniformApplied) {
         if (drawMode === ShaderManager.DRAW_MODE.default && drawable.skin) {
-          // If rotationCenterDirty or skinScaleDirty is dirty, then set _calculateTransform first
-          // because _rotationAdjusted and _skinScale    needs to call _calculateTransform before using
-          let uniformHasBeenSet = false;
-          if (drawable.transformBeforeCheckViewport()) {
-            Object.assign(uniforms, drawable.getUniforms());
-            uniformHasBeenSet = true;
-          }
+          // inViewport() reads _rotationAdjusted and _skinScale, which are only
+          // current once the transform maths has run. Refresh the transform when
+          // it is known to be stale, but copy nothing here: the single copy
+          // below supersedes whatever this would have produced.
+          if (drawable.transformBeforeCheckViewport()) drawable.getUniforms();
           if (!drawable.inViewport(halfNativeSizeX, halfNativeSizeY)) continue;
-          // If unconfirm was not set before
-          if (!uniformHasBeenSet) Object.assign(uniforms, drawable.getUniforms());
-        } else {
-          Object.assign(uniforms, drawable.getUniforms());
         }
       }
 
@@ -53118,7 +53112,7 @@ class RenderWebGL extends EventEmitter {
       // drawableScale is the "framebuffer-pixel-space" scale of the drawable, as percentages of the drawable's
       // "native size" (so 100 = same as skin's "native size", 200 = twice "native size").
       // If the framebuffer dimensions are the same as the stage's "native" size, there's no need to calculate it.
-      const drawableScale = framebufferSpaceScaleDiffers ? [drawable.scale[0] * opts.framebufferWidth / this._nativeSize[0], drawable.scale[1] * opts.framebufferHeight / this._nativeSize[1]] : drawable.scale;
+      const drawableScale = framebufferSpaceScaleDiffers ? [drawable._scale[0] * opts.framebufferWidth / this._nativeSize[0], drawable._scale[1] * opts.framebufferHeight / this._nativeSize[1]] : drawable._scale;
       const drawableTransform = drawable.transform || [0, 0];
 
       // If the skin or texture isn't ready yet, skip it.
@@ -53150,9 +53144,35 @@ class RenderWebGL extends EventEmitter {
       // Apply extra uniforms after the Drawable's, to allow overwriting.
       if (opts.extraUniforms) Object.assign(uniforms, opts.extraUniforms);
       if (uniforms.u_skin) {
-        twgl.setTextureParameters(gl, uniforms.u_skin, {
-          minMag: drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR
-        });
+        const texture = uniforms.u_skin;
+        const filterMode = drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR;
+        // Pen skins redraw into their texture, so skip the cache entirely.
+        if (drawable.skin._framebuffer) {
+          twgl.setTextureParameters(gl, texture, {
+            minMag: filterMode
+          });
+        } else {
+          // Include every input useNearest() reads, not just the mode, so a
+          // rotation or effect change still updates the filter.
+          const filterCache = this._textureFilterCache || (this._textureFilterCache = new WeakMap());
+          const scaleX = drawableScale[0];
+          const scaleY = drawableScale[1];
+          const direction = drawable._direction;
+          const effects = drawable.enabledEffects;
+          const last = filterCache.get(texture);
+          if (last === undefined || last.mode !== filterMode || last.direction !== direction || last.effects !== effects || last.scaleX !== scaleX || last.scaleY !== scaleY) {
+            filterCache.set(texture, {
+              mode: filterMode,
+              direction: direction,
+              effects: effects,
+              scaleX: scaleX,
+              scaleY: scaleY
+            });
+            twgl.setTextureParameters(gl, texture, {
+              minMag: filterMode
+            });
+          }
+        }
       }
       twgl.setUniforms(currentShader, uniforms);
       twgl.drawBufferInfo(gl, this._bufferInfo, gl.TRIANGLES);
@@ -156710,21 +156730,21 @@ class BlockUtility {
    * Set the thread to yield.
    */
   yield() {
-    this.thread.status = Thread.STATUS_YIELD;
+    this.thread.status = 2;
   }
 
   /**
    * pm: Set the thread to the running state.
    */
   defaultStatus() {
-    this.thread.status = Thread.STATUS_RUNNING;
+    this.thread.status = 0;
   }
 
   /**
    * Set the thread to yield until the next tick of the runtime.
    */
   yieldTick() {
-    this.thread.status = Thread.STATUS_YIELD_TICK;
+    this.thread.status = 3;
   }
 
   /**
@@ -157827,22 +157847,44 @@ class Blocks {
    * @param {!object} runtime Runtime to run all blocks in.
    */
   runAllMonitored(runtime) {
-    if (this._cache._monitored === null) {
-      this._cache._monitored = Object.keys(this._blocks).filter(blockId => this.getBlock(blockId).isMonitored).map(blockId => {
-        const targetId = this.getBlock(blockId).targetId;
-        return {
-          blockId,
+    let monitored = this._cache._monitored;
+    if (monitored === null) {
+      const blocks = this._blocks;
+      const ids = Object.keys(blocks);
+      monitored = this._cache._monitored = [];
+      for (let i = 0; i < ids.length; i++) {
+        // One lookup per block instead of two, and no filter/map pair.
+        const block = blocks[ids[i]];
+        if (!block || !block.isMonitored) continue;
+        const targetId = block.targetId;
+        monitored.push({
+          blockId: ids[i],
           target: targetId ? runtime.getTargetById(targetId) : null
-        };
-      });
+        });
+      }
     }
-    const monitored = this._cache._monitored;
+    if (monitored.length === 0) return;
+    // Build the set of live monitor threads once, then every monitor does a
+    // single hash lookup instead of a scan of the whole thread list.
+    let knownRunning;
     for (let i = 0; i < monitored.length; i++) {
-      const {
-        blockId,
-        target
-      } = monitored[i];
-      runtime.addMonitorScript(blockId, target);
+      const entry = monitored[i];
+      if (entry.target === null) {
+        // No owning target: fall back to the original scan.
+        runtime.addMonitorScript(entry.blockId, entry.target);
+        continue;
+      }
+      if (knownRunning === undefined) {
+        knownRunning = new Set();
+        const threads = runtime.threads;
+        for (let t = 0; t < threads.length; t++) {
+          const thread = threads[t];
+          if (thread.updateMonitor && thread.status !== 4) {
+            knownRunning.add(thread.topBlock);
+          }
+        }
+      }
+      runtime.addMonitorScript(entry.blockId, entry.target, knownRunning);
     }
   }
 
@@ -158479,7 +158521,7 @@ const handleReport = function handleReport(resolvedValue, sequencer, thread, blo
   if (isHat) {
     // Hat predicate was evaluated.
     if (thread.stackClick) {
-      thread.status = Thread.STATUS_RUNNING;
+      thread.status = 0;
     } else if (sequencer.runtime.getIsEdgeActivatedHat(opcode)) {
       // If this is an edge-activated hat, only proceed if the value is
       // true and used to be false, or the stack was activated explicitly
@@ -158488,13 +158530,13 @@ const handleReport = function handleReport(resolvedValue, sequencer, thread, blo
       const oldEdgeValue = thread.target.updateEdgeActivatedValue(currentBlockId, resolvedValue);
       const edgeWasActivated = hasOldEdgeValue ? !oldEdgeValue && resolvedValue : resolvedValue;
       if (edgeWasActivated) {
-        thread.status = Thread.STATUS_RUNNING;
+        thread.status = 0;
       } else {
         sequencer.retireThread(thread);
       }
     } else if (resolvedValue) {
       // Predicate returned true: allow the script to run.
-      thread.status = Thread.STATUS_RUNNING;
+      thread.status = 0;
     } else {
       // Predicate returned false: do not allow script to run
       sequencer.retireThread(thread);
@@ -158520,13 +158562,13 @@ const handleReport = function handleReport(resolvedValue, sequencer, thread, blo
       }
     }
     // Finished any yields.
-    thread.status = Thread.STATUS_RUNNING;
+    thread.status = 0;
   }
 };
 const handlePromise = (primitiveReportedValue, sequencer, thread, blockCached, lastOperation) => {
-  if (thread.status === Thread.STATUS_RUNNING) {
+  if (thread.status === 0) {
     // Primitive returned a promise; automatically yield thread.
-    thread.status = Thread.STATUS_PROMISE_WAIT;
+    thread.status = 1;
   }
   // Promise handlers
   primitiveReportedValue.then(resolvedValue => {
@@ -158559,7 +158601,7 @@ const handlePromise = (primitiveReportedValue, sequencer, thread, blockCached, l
     // Promise rejected: the primitive had some error.
     // Log it and proceed.
     log.warn('Primitive rejected promise: ', rejectionReason);
-    thread.status = Thread.STATUS_RUNNING;
+    thread.status = 0;
     thread.popStack();
   });
 };
@@ -158901,14 +158943,6 @@ const execute = function execute(sequencer, thread) {
 
     // Fields are set during opCached initialization.
 
-    // Blocks should glow when a script is starting,
-    // not after it has finished (see #1404).
-    // Only blocks in blockContainers that don't forceNoGlow
-    // should request a glow.
-    if (!blockContainer.forceNoGlow) {
-      thread.requestScriptGlowInFrame = true;
-    }
-
     // Inputs are set during previous steps in the loop.
 
     const primitiveReportedValue = blockFunction(argValues, blockUtility);
@@ -158941,7 +158975,7 @@ const execute = function execute(sequencer, thread) {
       // We are waiting for a promise. Stop running this set of operations
       // and continue them later after thawing the reported values.
       break;
-    } else if (thread.status === Thread.STATUS_RUNNING) {
+    } else if (thread.status === 0) {
       if (lastOperation) {
         handleReport(primitiveReportedValue, sequencer, thread, opCached, lastOperation);
       } else {
@@ -158958,7 +158992,7 @@ const execute = function execute(sequencer, thread) {
           parentValues[inputName] = primitiveReportedValue;
         }
       }
-    } else if (thread.status === Thread.STATUS_DONE) {
+    } else if (thread.status === 4) {
       // Nothing else to execute.
       break;
     }
@@ -161760,7 +161794,7 @@ class Runtime extends EventEmitter {
    * @return {boolean} True if the thread is active/running.
    */
   isActiveThread(thread) {
-    return thread.stack.length > 0 && thread.status !== Thread.STATUS_DONE && this.threads.indexOf(thread) > -1;
+    return thread.stack.length > 0 && thread.status !== 4 && this.threads.indexOf(thread) > -1;
   }
 
   /**
@@ -161769,7 +161803,7 @@ class Runtime extends EventEmitter {
    * @return {boolean} True if the thread is waiting
    */
   isWaitingThread(thread) {
-    return thread.status === Thread.STATUS_PROMISE_WAIT || thread.status === Thread.STATUS_YIELD_TICK || !this.isActiveThread(thread);
+    return thread.status === 1 || thread.status === 3 || !this.isActiveThread(thread);
   }
 
   /**
@@ -161788,7 +161822,7 @@ class Runtime extends EventEmitter {
     // Remove any existing thread.
     for (let i = 0; i < this.threads.length; i++) {
       // Toggling a script that's already running turns it off
-      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== Thread.STATUS_DONE) {
+      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4) {
         const blockContainer = opts.target.blocks;
         const opcode = blockContainer.getOpcode(blockContainer.getBlock(topBlockId));
         if (this.getIsEdgeActivatedHat(opcode) && this.threads[i].stackClick !== opts.stackClick) {
@@ -161809,12 +161843,18 @@ class Runtime extends EventEmitter {
    * @param {!string} topBlockId ID of block that starts the script.
    * @param {?Target} optTarget target Target to run script on. If not supplied, uses editing target.
    */
-  addMonitorScript(topBlockId, optTarget) {
+  addMonitorScript(topBlockId, optTarget, knownRunning) {
     if (!optTarget) optTarget = this._editingTarget;
-    for (let i = 0; i < this.threads.length; i++) {
-      // Don't re-add the script if it's already running
-      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== Thread.STATUS_DONE && this.threads[i].updateMonitor) {
-        return;
+    if (knownRunning !== undefined) {
+      // Caller already collected every live monitor thread this tick.
+      if (knownRunning.has(topBlockId)) return;
+      knownRunning.add(topBlockId);
+    } else {
+      for (let i = 0; i < this.threads.length; i++) {
+        // Don't re-add the script if it's already running
+        if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4 && this.threads[i].updateMonitor) {
+          return;
+        }
       }
     }
     // Otherwise add it.
@@ -161916,7 +161956,7 @@ class Runtime extends EventEmitter {
         for (let j = 0; j < startingThreadListLength; j++) {
           if (this.threads[j].target === target && this.threads[j].topBlock === topBlockId &&
           // stack click threads and hat threads can coexist
-          !this.threads[j].stackClick && this.threads[j].status !== Thread.STATUS_DONE) {
+          !this.threads[j].stackClick && this.threads[j].status !== 4) {
             // Some thread is already running.
             return;
           }
@@ -162231,8 +162271,25 @@ class Runtime extends EventEmitter {
       this.profiler.start(stepProfilerId);
     }
 
-    // Clean up threads that were told to stop during or since the last step
-    this.threads = this.threads.filter(thread => !thread.isKilled);
+    // Clean up threads that were told to stop during or since the last step.
+    // Compacting in place keeps the array identity and allocates nothing on a
+    // frame where no thread was killed.
+    const allThreads = this.threads;
+    let killedThreads = false;
+    for (let ti = 0; ti < allThreads.length; ti++) {
+      if (allThreads[ti].isKilled) {
+        killedThreads = true;
+        break;
+      }
+    }
+    if (killedThreads) {
+      let keptThreads = 0;
+      for (let ti = 0; ti < allThreads.length; ti++) {
+        const thread = allThreads[ti];
+        if (!thread.isKilled) allThreads[keptThreads++] = thread;
+      }
+      allThreads.length = keptThreads;
+    }
     this.updateThreadMap();
 
     // Find all edge-activated hats, and add them to threads to be evaluated.
@@ -162257,10 +162314,16 @@ class Runtime extends EventEmitter {
       this.profiler.stop();
     }
     this.emit(Runtime.AFTER_EXECUTE);
-    this._updateGlows(doneThreads);
     // Add done threads so that even if a thread finishes within 1 frame, the green
     // flag will still indicate that a script ran.
-    this._emitProjectRunStatus(this.threads.length + doneThreads.length - this._getMonitorThreadCount([...this.threads, ...doneThreads]));
+    let monitorThreadCount = 0;
+    for (let mi = 0; mi < this.threads.length; mi++) {
+      if (this.threads[mi].updateMonitor) monitorThreadCount++;
+    }
+    for (let mi = 0; mi < doneThreads.length; mi++) {
+      if (doneThreads[mi].updateMonitor) monitorThreadCount++;
+    }
+    this._emitProjectRunStatus(this.threads.length + doneThreads.length - monitorThreadCount);
     // Store threads that completed this iteration for testing and other
     // internal purposes.
     this._lastStepDoneThreads = doneThreads;
@@ -162330,9 +162393,6 @@ class Runtime extends EventEmitter {
   setEditingTarget(editingTarget) {
     const oldEditingTarget = this._editingTarget;
     this._editingTarget = editingTarget;
-    // Script glows must be cleared.
-    this._scriptGlowsPreviousFrame = [];
-    this._updateGlows();
     if (oldEditingTarget !== this._editingTarget) {
       this.requestToolboxExtensionsUpdate();
     }
@@ -162629,55 +162689,6 @@ class Runtime extends EventEmitter {
    * Looks at `this.threads` and notices which have turned on/off new glows.
    * @param {Array.<Thread>=} optExtraThreads Optional list of inactive threads.
    */
-  _updateGlows(optExtraThreads) {
-    const searchThreads = [];
-    searchThreads.push.apply(searchThreads, this.threads);
-    if (optExtraThreads) {
-      searchThreads.push.apply(searchThreads, optExtraThreads);
-    }
-    // Set of scripts that request a glow this frame.
-    const requestedGlowsThisFrame = [];
-    // Final set of scripts glowing during this frame.
-    const finalScriptGlows = [];
-    // Find all scripts that should be glowing.
-    for (let i = 0; i < searchThreads.length; i++) {
-      const thread = searchThreads[i];
-      const target = thread.target;
-      if (target === this._editingTarget) {
-        const blockForThread = thread.blockGlowInFrame;
-        if (thread.requestScriptGlowInFrame || thread.stackClick) {
-          let script = target.blocks.getTopLevelScript(blockForThread);
-          if (!script) {
-            // Attempt to find in flyout blocks.
-            script = this.flyoutBlocks.getTopLevelScript(blockForThread);
-          }
-          if (script) {
-            requestedGlowsThisFrame.push(script);
-          }
-        }
-      }
-    }
-    // Compare to previous frame.
-    for (let j = 0; j < this._scriptGlowsPreviousFrame.length; j++) {
-      const previousFrameGlow = this._scriptGlowsPreviousFrame[j];
-      if (requestedGlowsThisFrame.indexOf(previousFrameGlow) < 0) {
-        // Glow turned off.
-        this.glowScript(previousFrameGlow, false);
-      } else {
-        // Still glowing.
-        finalScriptGlows.push(previousFrameGlow);
-      }
-    }
-    for (let k = 0; k < requestedGlowsThisFrame.length; k++) {
-      const currentFrameGlow = requestedGlowsThisFrame[k];
-      if (this._scriptGlowsPreviousFrame.indexOf(currentFrameGlow) < 0) {
-        // Glow turned on.
-        this.glowScript(currentFrameGlow, true);
-        finalScriptGlows.push(currentFrameGlow);
-      }
-    }
-    this._scriptGlowsPreviousFrame = finalScriptGlows;
-  }
 
   /**
    * Emit run start/stop after each tick. Emits when `this.threads.length` goes
@@ -162696,17 +162707,11 @@ class Runtime extends EventEmitter {
   }
 
   /**
-   * "Quiet" a script's glow: stop the VM from generating glow/unglow events
-   * about that script. Use when a script has just been deleted, but we may
-   * still be tracking glow data about it.
+   * Glow is removed at runtime (see tools/patch-runtime-perf.js). Kept as a
+   * no-op so callers that tidy up after deleting a script keep working.
    * @param {!string} scriptBlockId Id of top-level block in script to quiet.
    */
-  quietGlow(scriptBlockId) {
-    const index = this._scriptGlowsPreviousFrame.indexOf(scriptBlockId);
-    if (index > -1) {
-      this._scriptGlowsPreviousFrame.splice(index, 1);
-    }
-  }
+  quietGlow(scriptBlockId) {}
 
   /**
    * Emit feedback for block glowing (used in the sequencer).
@@ -162795,14 +162800,21 @@ class Runtime extends EventEmitter {
   requestUpdateMonitor(monitor) {
     const id = monitor.get('id');
     if (this._monitorState.has(id)) {
-      this._monitorState =
+      const existing = this._monitorState.get(id);
       // Use mergeWith here to prevent undefined values from overwriting existing ones
-      this._monitorState.set(id, this._monitorState.get(id).mergeWith((prev, next) => {
+      const merged = existing.mergeWith((prev, next) => {
         if (typeof next === 'undefined' || next === null) {
           return prev;
         }
         return next;
-      }, monitor));
+      }, monitor);
+      // Set only when something actually changed. Otherwise the OrderedMap keeps
+      // its identity and _step's equals() check short-circuits, so no
+      // MONITORS_UPDATE is emitted, no redux action is dispatched and React
+      // does not re-render the monitor overlay for an unchanged value.
+      if (!merged.equals(existing)) {
+        this._monitorState = this._monitorState.set(id, merged);
+      }
       return true;
     }
     return false;
@@ -163351,22 +163363,22 @@ class Sequencer {
       for (let i = 0; i < threads.length; i++) {
         const activeThread = this.activeThread = threads[i];
         // Check if the thread is done so it is not executed.
-        if (activeThread.stack.length === 0 || activeThread.status === Thread.STATUS_DONE) {
+        if (activeThread.stack.length === 0 || activeThread.status === 4) {
           // Finished with this thread.
           stoppedThread = true;
           continue;
         }
-        if (activeThread.status === Thread.STATUS_PAUSED) {
+        if (activeThread.status === 5) {
           if (activeThread.timer && !activeThread.timer._pausedTime) {
             activeThread.timer.pause();
           }
           continue;
         }
-        if (activeThread.status === Thread.STATUS_YIELD_TICK && !ranFirstTick) {
+        if (activeThread.status === 3 && !ranFirstTick) {
           // Clear single-tick yield from the last call of `stepThreads`.
-          activeThread.status = Thread.STATUS_RUNNING;
+          activeThread.status = 0;
         }
-        if (activeThread.status === Thread.STATUS_RUNNING || activeThread.status === Thread.STATUS_YIELD) {
+        if (activeThread.status === 0 || activeThread.status === 2) {
           // Normal-mode thread: step.
           if (this.runtime.profiler !== null) {
             if (stepThreadProfilerId === -1) {
@@ -163379,12 +163391,12 @@ class Sequencer {
           this.stepThread(activeThread);
           activeThread.warpTimer = null;
         }
-        if (activeThread.status === Thread.STATUS_RUNNING) {
+        if (activeThread.status === 0) {
           numActiveThreads++;
         }
         // Check if the thread completed while it just stepped to make
         // sure we remove it before the next iteration of all threads.
-        if (activeThread.stack.length === 0 || activeThread.status === Thread.STATUS_DONE) {
+        if (activeThread.stack.length === 0 || activeThread.status === 4) {
           // Finished with this thread.
           stoppedThread = true;
         }
@@ -163401,7 +163413,7 @@ class Sequencer {
         let nextActiveThread = 0;
         for (let i = 0; i < this.runtime.threads.length; i++) {
           const thread = this.runtime.threads[i];
-          if (thread.stack.length !== 0 && thread.status !== Thread.STATUS_DONE) {
+          if (thread.stack.length !== 0 && thread.status !== 4) {
             this.runtime.threads[nextActiveThread] = thread;
             nextActiveThread++;
           } else {
@@ -163432,7 +163444,7 @@ class Sequencer {
 
       // Did the null follow a hat block?
       if (thread.stack.length === 0) {
-        thread.status = Thread.STATUS_DONE;
+        thread.status = 4;
         return;
       }
     }
@@ -163461,23 +163473,23 @@ class Sequencer {
       }
       thread.blockGlowInFrame = currentBlockId;
       // If the thread has yielded or is waiting, yield to other threads.
-      if (thread.status === Thread.STATUS_YIELD) {
+      if (thread.status === 2) {
         // Mark as running for next iteration.
-        thread.status = Thread.STATUS_RUNNING;
+        thread.status = 0;
         // In warp mode, yielded blocks are re-executed immediately.
         if (isWarpMode && thread.warpTimer.timeElapsed() <= Sequencer.WARP_TIME) {
           continue;
         }
         return;
-      } else if (thread.status === Thread.STATUS_PROMISE_WAIT) {
+      } else if (thread.status === 1) {
         // A promise was returned by the primitive. Yield the thread
         // until the promise resolves. Promise resolution should reset
         // thread.status to Thread.STATUS_RUNNING.
         return;
-      } else if (thread.status === Thread.STATUS_YIELD_TICK) {
+      } else if (thread.status === 3) {
         // stepThreads will reset the thread to Thread.STATUS_RUNNING
         return;
-      } else if (thread.status === Thread.STATUS_DONE) {
+      } else if (thread.status === 4) {
         // Nothing more to execute.
         return;
       }
@@ -163490,7 +163502,7 @@ class Sequencer {
         thread.popStack();
         if (thread.stack.length === 0) {
           // No more stack to run!
-          thread.status = Thread.STATUS_DONE;
+          thread.status = 4;
           return;
         }
         const stackFrame = thread.peekStackFrame();
@@ -163562,7 +163574,7 @@ class Sequencer {
     thread.pushStack(definition);
     // In known warp-mode threads, only yield when time is up.
     if (thread.peekStackFrame().warpMode && thread.warpTimer.timeElapsed() > Sequencer.WARP_TIME) {
-      thread.status = Thread.STATUS_YIELD;
+      thread.status = 2;
     } else {
       // Look for warp-mode flag on definition, and set the thread
       // to warp-mode if needed.
@@ -163581,7 +163593,7 @@ class Sequencer {
         thread.peekStackFrame().warpMode = true;
       } else if (isRecursive) {
         // In normal-mode threads, yield any time we have a recursive call.
-        thread.status = Thread.STATUS_YIELD;
+        thread.status = 2;
       }
     }
   }
@@ -163593,8 +163605,7 @@ class Sequencer {
   retireThread(thread) {
     thread.stack = [];
     thread.stackFrame = [];
-    thread.requestScriptGlowInFrame = false;
-    thread.status = Thread.STATUS_DONE;
+    thread.status = 4;
     if (thread.isCompiled) {
       thread.procedures = null;
       thread.generator = null;
@@ -164593,12 +164604,6 @@ class Thread {
     this.blockContainer = null;
 
     /**
-     * Whether the thread requests its script to glow during this frame.
-     * @type {boolean}
-     */
-    this.requestScriptGlowInFrame = false;
-
-    /**
      * Which block ID should glow during this frame, if any.
      * @type {?string}
      */
@@ -164702,7 +164707,12 @@ class Thread {
     return "".concat(target.id, "&").concat(topBlock);
   }
   getId() {
-    return Thread.getIdFromTargetAndBlock(this.target, this.topBlock);
+    if (this._idTarget !== this.target || this._idTopBlock !== this.topBlock) {
+      this._idTarget = this.target;
+      this._idTopBlock = this.topBlock;
+      this._cachedId = Thread.getIdFromTargetAndBlock(this.target, this.topBlock);
+    }
+    return this._cachedId;
   }
 
   /**
@@ -164762,8 +164772,7 @@ class Thread {
     }
     if (this.stack.length === 0) {
       // Clean up!
-      this.requestScriptGlowInFrame = false;
-      this.status = Thread.STATUS_DONE;
+      this.status = 4;
     }
   }
 
@@ -164814,7 +164823,7 @@ class Thread {
    */
   pause() {
     this.originalStatus = this.status;
-    this.status = Thread.STATUS_PAUSED;
+    this.status = 5;
     if (this.timer) this.timer.pause();
   }
 
@@ -164947,7 +164956,6 @@ class Thread {
     this.executableHat = result.executableHat;
     if (!this.blockContainer.forceNoGlow) {
       this.blockGlowInFrame = this.topBlock;
-      this.requestScriptGlowInFrame = true;
     }
     this.isCompiled = true;
   }
@@ -220318,7 +220326,12 @@ const parseScratchAssets = function parseScratchAssets(object, runtime, topLevel
       // the file name of the costume should be the baseLayerID followed by the file ext
       const assetFileName = "".concat(costumeSource.baseLayerID, ".").concat(ext);
       const textLayerFileName = costumeSource.textLayerID ? "".concat(costumeSource.textLayerID, ".png") : null;
-      costumePromises.push(deserializeCostume(costume, runtime, zip, assetFileName, textLayerFileName).then(() => loadCostume(costume.md5, costume, runtime, 2 /* optVersion */)));
+      if (runtime.lazyAssets) {
+                runtime.lazyAssets.defer(costume, () => deserializeCostume(costume, runtime, zip, assetFileName, textLayerFileName).then(() => loadCostume(costume.md5, costume, runtime, 2 /* optVersion */)));
+                costumePromises.push(Promise.resolve(costume));
+              } else {
+                costumePromises.push(deserializeCostume(costume, runtime, zip, assetFileName, textLayerFileName).then(() => loadCostume(costume.md5, costume, runtime, 2 /* optVersion */)));
+              }
     }
   }
   // Sounds from JSON
@@ -220354,7 +220367,12 @@ const parseScratchAssets = function parseScratchAssets(object, runtime, topLevel
       // the file name of the sound should be the soundID (provided from the project.json)
       // followed by the file ext
       const assetFileName = "".concat(soundSource.soundID, ".").concat(ext);
-      soundPromises.push(deserializeSound(sound, runtime, zip, assetFileName).then(() => loadSound(sound, runtime, soundBank)));
+      if (runtime.lazyAssets) {
+                runtime.lazyAssets.defer(sound, () => deserializeSound(sound, runtime, zip, assetFileName).then(() => loadSound(sound, runtime, soundBank)));
+                soundPromises.push(Promise.resolve(sound));
+              } else {
+                soundPromises.push(deserializeSound(sound, runtime, zip, assetFileName).then(() => loadSound(sound, runtime, soundBank)));
+              }
     }
   }
 
@@ -223773,7 +223791,11 @@ const parseScratchAssets = function parseScratchAssets(object, runtime, zip) {
     // we're always loading the 'sb3' representation of the costume
     // any translation that needs to happen will happen in the process
     // of building up the costume object into an sb3 format
-    return deserializeCostume(costume, runtime, zip).then(() => loadCostume(costumeMd5Ext, costume, runtime));
+    if (runtime.lazyAssets) {
+          runtime.lazyAssets.defer(costume, () => deserializeCostume(costume, runtime, zip).then(() => loadCostume(costumeMd5Ext, costume, runtime)));
+          return Promise.resolve(costume);
+        }
+        return deserializeCostume(costume, runtime, zip).then(() => loadCostume(costumeMd5Ext, costume, runtime));
     // Only attempt to load the costume after the deserialization
     // process has been completed
   });
@@ -223797,7 +223819,11 @@ const parseScratchAssets = function parseScratchAssets(object, runtime, zip) {
     // we're always loading the 'sb3' representation of the costume
     // any translation that needs to happen will happen in the process
     // of building up the costume object into an sb3 format
-    return deserializeSound(sound, runtime, zip).then(() => loadSound(sound, runtime, assets.soundBank));
+    if (runtime.lazyAssets) {
+          runtime.lazyAssets.defer(sound, () => deserializeSound(sound, runtime, zip).then(() => loadSound(sound, runtime, assets.soundBank)));
+          return Promise.resolve(sound);
+        }
+        return deserializeSound(sound, runtime, zip).then(() => loadSound(sound, runtime, assets.soundBank));
     // Only attempt to load the sound after the deserialization
     // process has been completed.
   });
@@ -235063,4 +235089,1117 @@ class VideoProvider {
 /***/ })
 
 /******/ });
+/* ==== lazy-assets.js (inlined) ==== */
+/*
+ * Lazy asset loading for packaged projects.
+ *
+ * A packaged project normally fetches and decodes every costume and sound
+ * before the first frame. Projects with hundreds of assets therefore spend
+ * seconds in loading and hold all decoded data in memory at once. This shim
+ * keeps each asset's metadata (name, id, rotation centre, size, sample rate)
+ * but defers the expensive part - fetching bytes, building renderer skins and
+ * decoding audio - until the asset is actually used.
+ *
+ * Packaged only. The editor keeps loading everything up front so the sprite
+ * pane, thumbnails and blocks behave exactly as before.
+ *
+ * If an asset is used before it is ready, the shim starts loading it and
+ * applies it when it arrives, so nothing breaks - a costume may just appear a
+ * frame or two late, which is what Scratch already does while assets load.
+ * Scripts that cannot tolerate that latency can use the bundled "Asset
+ * Loading" extension to preload specific assets or everything.
+ *
+ * This file is inlined into scaffolding-min.js / scaffolding-full.js by
+ * tools/patch-lazy-assets.js. It is appended outside the webpack module graph,
+ * so it depends only on globals and on the runtime's public-ish surface.
+ */
+(function () {
+  "use strict";
+
+  if (typeof window === "undefined") return;
+  if (window.ScaffoldingLazyAssets) return;
+
+  var VERSION = 1;
+  var COSTUME_OPS = [
+    "looks_switchcostumeto",
+    "looks_nextcostume",
+    "looks_costumenumbername",
+  ];
+  var SOUND_OPS = [
+    "sound_play",
+    "sound_playuntildone",
+    "sound_playfromstart",
+    "sound_seteffectto",
+    "sound_changeeffectby",
+    "sound_setvolumeto",
+    "sound_changevolumeby",
+    "sound_stopallsounds",
+  ];
+
+  function noop() {}
+
+  function isThenable(value) {
+    return value && typeof value.then === "function";
+  }
+
+  function hasLoader(entry) {
+    return Boolean(entry && typeof entry.__lazyLoad === "function");
+  }
+
+  function createState(runtime) {
+    return {
+      runtime: runtime,
+      enabled: true,
+      pending: 0,
+      waiting: [],
+      // Called once when every deferred asset has been read, so the caller can
+      // release the project archive (in the single-file HTML build the archive
+      // is the only copy of the assets).
+      releaseSource: null,
+      pendingDeferred: 0,
+    };
+  }
+
+  // ── Loading ───────────────────────────────────────────────────────────────
+
+  function settle(state) {
+    if (state.pending > 0) return;
+    var waiters = state.waiting.slice();
+    state.waiting.length = 0;
+    waiters.forEach(function (resolve) {
+      resolve();
+    });
+  }
+
+  function whenIdle(state) {
+    if (!state || state.pending === 0) return Promise.resolve();
+    return new Promise(function (resolve) {
+      state.waiting.push(resolve);
+    });
+  }
+
+  function track(state, promise) {
+    state.pending += 1;
+    var done = function (value) {
+      state.pending -= 1;
+      settle(state);
+      return value;
+    };
+    var failed = function (error) {
+      state.pending -= 1;
+      settle(state);
+      throw error;
+    };
+    return promise.then(done, failed);
+  }
+
+  // ── Loading ───────────────────────────────────────────────────────────────
+
+  /**
+   * Marks an asset entry as deferred. The loader closure is provided by the
+   * deserializer, which owns the knowledge of how to build the skin or sound
+   * player for that kind of asset.
+   */
+  function defer(state, entry, loader) {
+    if (!entry || typeof loader !== "function") return entry;
+    try {
+      Object.defineProperty(entry, "__lazyLoad", {
+        value: loader,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      Object.defineProperty(entry, "__lazyState", {
+        value: state,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      state.pendingDeferred += 1;
+    } catch (error) {
+      // Frozen entry: load it immediately so it still works.
+      try {
+        loader();
+      } catch (ignored) {
+        noop();
+      }
+    }
+    return entry;
+  }
+
+  /**
+   * Loads one asset if it is still deferred. Safe to call repeatedly.
+   *
+   * Concurrent calls must share the same in-flight promise. The loader is
+   * consumed (set to undefined) before it is awaited, so without a
+   * per-entry record of the running load a second caller sees "no loader left"
+   * and resolves immediately -- while `soundId`/`skinId` are still unset. That
+   * made a sound started during its own load play silently. Keeping the
+   * in-flight promise on the entry means every caller waits for the same
+   * completion.
+   */
+  function ensure(state, entry) {
+    if (!entry) return Promise.resolve(entry);
+    // Already loading: join the existing load rather than resolving early.
+    if (entry.__lazyInFlight) return entry.__lazyInFlight;
+    if (!hasLoader(entry)) return Promise.resolve(entry);
+    var loader = entry.__lazyLoad;
+    entry.__lazyLoad = undefined;
+    var started;
+    try {
+      started = loader();
+    } catch (error) {
+      consumeDeferred(state);
+      return Promise.reject(error);
+    }
+    var promise = isThenable(started) ? started : Promise.resolve(started);
+    var tracked = track(state, promise).then(
+      function (value) {
+        consumeDeferred(state);
+        clearInFlight(entry);
+        return value || entry;
+      },
+      function (error) {
+        consumeDeferred(state);
+        clearInFlight(entry);
+        throw error;
+      }
+    );
+    setInFlight(entry, tracked);
+    return tracked;
+  }
+
+  // The in-flight promise is stored non-enumerably so it never shows up in
+  // property dumps or serialization of costume/sound metadata.
+  function setInFlight(entry, promise) {
+    try {
+      Object.defineProperty(entry, "__lazyInFlight", {
+        value: promise,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch (error) {
+      // Frozen entry: nothing to record, and nothing to join.
+      noop();
+    }
+  }
+
+  function clearInFlight(entry) {
+    try {
+      entry.__lazyInFlight = undefined;
+    } catch (error) {
+      noop();
+    }
+  }
+
+  /**
+   * One fewer deferred asset remains. When the last one is read, release the
+   * project archive (or whatever the caller registered) so its memory can be
+   * reclaimed. Loading errors count too, otherwise a broken asset would keep
+   * the archive alive forever.
+   */
+  function consumeDeferred(state) {
+    if (state.pendingDeferred > 0) state.pendingDeferred -= 1;
+    if (state.pendingDeferred > 0) return;
+    var release = state.releaseSource;
+    state.releaseSource = null;
+    if (release) {
+      try {
+        release();
+      } catch (error) {
+        noop();
+      }
+    }
+  }
+
+  /**
+   * How many assets are not usable yet. An asset counts while it is still
+   * deferred *and* while its load is in flight -- a mid-load asset has no
+   * loader left but is not ready, and counting only deferred assets made the
+   * "assets still loading" / "all assets loaded?" blocks report done early.
+   */
+  function isPendingAsset(item) {
+    return Boolean(item && (hasLoader(item) || item.__lazyInFlight));
+  }
+
+  function pendingCount(runtime) {
+    var total = 0;
+    var seen = new Set();
+    ((runtime && runtime.targets) || []).forEach(function (target) {
+      if (!target) return;
+      (target.getCostumes ? target.getCostumes() : []).forEach(function (item) {
+        if (isPendingAsset(item) && !seen.has(item)) {
+          seen.add(item);
+          total += 1;
+        }
+      });
+      (target.getSounds ? target.getSounds() : []).forEach(function (item) {
+        if (isPendingAsset(item) && !seen.has(item)) {
+          seen.add(item);
+          total += 1;
+        }
+      });
+    });
+    return total;
+  }
+
+  // ── Lookups used by the wrapped primitives ────────────────────────────────
+
+  function costumeIndexByName(target, name) {
+    var costumes = (target && target.getCostumes ? target.getCostumes() : []) || [];
+    var text = String(name === undefined || name === null ? "" : name);
+    for (var i = 0; i < costumes.length; i += 1) {
+      if (costumes[i] && costumes[i].name === text) return i;
+    }
+    var index = Number(text);
+    if (Number.isFinite(index) && index >= 1 && index <= costumes.length) {
+      return index - 1;
+    }
+    return -1;
+  }
+
+  function costumeForRequest(target, args) {
+    if (!target) return null;
+    var costumes = target.getCostumes ? target.getCostumes() : [];
+    if (!costumes.length) return null;
+    var name = args ? args.COSTUME : undefined;
+    if (name === undefined || name === null || name === "") {
+      return costumes[target.currentCostume] || costumes[0];
+    }
+    var index = costumeIndexByName(target, name);
+    if (index >= 0) return costumes[index];
+    var text = String(name).toLowerCase();
+    if (text === "next costume") {
+      return costumes[(target.currentCostume + 1) % costumes.length];
+    }
+    if (text === "previous costume") {
+      return costumes[(target.currentCostume - 1 + costumes.length) % costumes.length];
+    }
+    return null;
+  }
+
+  function soundForRequest(target, args) {
+    if (!target) return null;
+    var sounds = (target.getSounds ? target.getSounds() : []) || [];
+    if (!sounds.length) return null;
+    var name = args ? args.SOUND_MENU : undefined;
+    if (name === undefined || name === null || name === "") return sounds[0];
+    var text = String(name);
+    for (var i = 0; i < sounds.length; i += 1) {
+      if (sounds[i] && sounds[i].name === text) return sounds[i];
+    }
+    var index = Number(text);
+    if (Number.isFinite(index) && index >= 1 && index <= sounds.length) {
+      return sounds[index - 1];
+    }
+    return null;
+  }
+
+  // ── Primitive wrappers ────────────────────────────────────────────────────
+
+  /**
+   * Swap `util` for a copy that pins the target captured at call time.
+   *
+   * `util.target` is a getter (`this.thread.target`), and in compiled scripts
+   * `util` is the single shared CompatibilityLayerBlockUtility whose `.thread`
+   * is reassigned for every block that runs. Deferring the primitive and then
+   * calling it with the original `util` therefore resumes against whatever
+   * block ran most recently: the sound plays with another target's effects and
+   * volume, which is what made audio sound like it had stale properties, or
+   * like several sounds were fighting.
+   *
+   * Everything else on `util` must stay live (the sequencer, branch state), so
+   * this copies the object and redefines only `target`.
+   */
+  function pinTarget(util, target) {
+    if (!util || !target) return util;
+    var pinned = Object.create(util);
+    Object.defineProperty(pinned, "target", {
+      value: target,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+    return pinned;
+  }
+
+  function wrapPrimitive(runtime, state, opcode, resolveAsset) {
+    var primitives = runtime && runtime._primitives;
+    if (!primitives || typeof primitives[opcode] !== "function") return;
+    var original = primitives[opcode];
+    if (original.__lazyWrapped) return;
+    var wrapped = function (args, util) {
+      var target = util && util.target;
+      var entry = resolveAsset(target, args);
+      // `hasLoader` is false once a load has started (the loader is consumed
+      // before it is awaited), so it cannot be used to decide whether to wait.
+      // Checking the in-flight record as well is what makes a sound started
+      // during its own load play once loading finishes instead of silently
+      // doing nothing.
+      var pending = entry && (hasLoader(entry) || entry.__lazyInFlight);
+      if (!pending) return original.apply(this, arguments);
+      var self = this;
+      // Pin the target now: after the await, the shared util belongs to some
+      // other thread and util.target would resolve to the wrong sprite.
+      var args0 = args;
+      var pinnedUtil = pinTarget(util, target);
+      // Start loading, then run the primitive once the asset is ready so the
+      // first play or switch is not silently dropped.
+      return ensure(state, entry).then(
+        function () {
+          return original.call(self, args0, pinnedUtil);
+        },
+        function () {
+          // Loading failed. Running the primitive now would use an unset
+          // soundId/skinId: `SoundBank#getSoundPlayer` returns undefined for a
+          // missing id and the following `player.stop()` throws. Resolve
+          // instead so the script continues and the failure stays a load error
+          // rather than turning into a confusing runtime exception.
+          return undefined;
+        }
+      );
+    };
+    wrapped.__lazyWrapped = true;
+    wrapped.__lazyOriginal = original;
+    primitives[opcode] = wrapped;
+  }
+
+  function hookPrimitives(state) {
+    var runtime = state.runtime;
+    SOUND_OPS.forEach(function (opcode) {
+      wrapPrimitive(runtime, state, opcode, function (target, args) {
+        if (opcode === "sound_stopallsounds") return null;
+        return soundForRequest(target, args);
+      });
+    });
+    COSTUME_OPS.forEach(function (opcode) {
+      if (opcode === "looks_costumenumbername") return;
+      wrapPrimitive(runtime, state, opcode, function (target, args) {
+        return costumeForRequest(target, args);
+      });
+    });
+  }
+
+  /**
+   * The bundled "text" extension ships 14 blocks marked "(NOT USABLE YET)" and
+   * `hideFromPalette`, but never implements them. The VM warns for every
+   * declared-but-missing block function, which floods the console with 14
+   * warnings x 4 (one per menu refresh) about blocks the project may not even
+   * use. Those warnings are noise from an upstream placeholder, so filter just
+   * that message and leave every other warning intact.
+   */
+  var SUPPRESSED_WARN = "Could not find extension block function called";
+  var PLACEHOLDER_FUNCS = [
+    "startAnimate",
+    "animateUntilDone",
+    "isAnimating",
+    "getAnimateDuration",
+    "setAnimateDuration",
+    "resetAnimateDuration",
+    "getTypeDelay",
+    "setTypeDelay",
+    "resetTypeDelay",
+    "getTextAttribute",
+    "getLines",
+    "setAlignment",
+    "setWidthValue",
+    "resetWidth",
+  ];
+
+  function silencePlaceholderWarnings() {
+    if (typeof console === "undefined" || console.__lazyPatched) return;
+    var originalWarn = console.warn;
+    if (typeof originalWarn !== "function") return;
+    console.warn = function () {
+      try {
+        var first = arguments[0];
+        if (typeof first === "string" && first.indexOf(SUPPRESSED_WARN) !== -1) {
+          var text = "";
+          for (var i = 0; i < arguments.length; i += 1) {
+            text += String(arguments[i]) + " ";
+          }
+          for (var j = 0; j < PLACEHOLDER_FUNCS.length; j += 1) {
+            if (text.indexOf(PLACEHOLDER_FUNCS[j]) !== -1) return;
+          }
+        }
+      } catch (error) {
+        // Fall through to the real warn.
+      }
+      return originalWarn.apply(console, arguments);
+    };
+    console.__lazyPatched = true;
+  }
+
+  /**
+   * A deferred costume has no skin yet, so `skinId` is null. The renderer's
+   * `updateDrawableSkinId` assigns `this._allSkins[skinId]`, which is
+   * `undefined` when the skin is missing - and both the transform maths (which
+   * only guards `!== null`) and the draw path break on that.
+   *
+   * Assigning `null` instead makes the drawable behave exactly like a freshly
+   * created one: the transform maths skips the rotation-centre step and
+   * `_drawThese` skips the drawable entirely (`if (!drawable.skin) continue`).
+   * The sprite therefore is not rendered until its skin has loaded, and appears
+   * as soon as it has.
+   */
+  function hookRenderer(state) {
+    var renderer = state.runtime && state.runtime.renderer;
+    if (!renderer || typeof renderer.updateDrawableSkinId !== "function") return;
+    if (renderer.updateDrawableSkinId.__lazyWrapped) return;
+    var original = renderer.updateDrawableSkinId;
+    renderer.updateDrawableSkinId = function (drawableID, skinId) {
+      var skins = this._allSkins;
+      var skin = null;
+      try {
+        skin = skins ? skins[skinId] : null;
+      } catch (error) {
+        skin = null;
+      }
+      if (!skin) {
+        // Not loaded yet: hide the drawable rather than handing it an
+        // undefined skin.
+        var drawable = this._allDrawables && this._allDrawables[drawableID];
+        if (drawable) {
+          drawable.skin = null;
+          if (typeof drawable.setTransformDirty === "function") {
+            drawable.setTransformDirty();
+          }
+          this.dirty = true;
+        }
+        return;
+      }
+      return original.call(this, drawableID, skinId);
+    };
+    renderer.updateDrawableSkinId.__lazyWrapped = true;
+  }
+
+  /**
+   * `setCostume` is called directly by the renderer path and by clones, so it
+   * needs the same treatment. It cannot await, so it starts the load and
+   * re-applies the costume if the target still wants it when it arrives.
+   */
+  function hookSetCostume(state) {
+    var runtime = state.runtime;
+    var sample = null;
+    try {
+      sample = (runtime.targets || []).find(function (target) {
+        return target && typeof target.setCostume === "function";
+      });
+    } catch (error) {
+      sample = null;
+    }
+    if (!sample) return;
+    var proto = Object.getPrototypeOf(sample);
+    if (!proto || typeof proto.setCostume !== "function" || proto.setCostume.__lazyWrapped) {
+      return;
+    }
+    var original = proto.setCostume;
+    proto.setCostume = function (index) {
+      var self = this;
+      var costumes = self.getCostumes ? self.getCostumes() : [];
+      // Resolve the same slot the original will use so the right asset loads.
+      var resolved = index;
+      if (resolved === Infinity || resolved === -Infinity || !resolved) resolved = 0;
+      resolved = Math.round(resolved);
+      if (costumes.length) {
+        var len = costumes.length;
+        resolved = ((resolved % len) + len) % len;
+      }
+      var pending = costumes[resolved];
+      // A costume that is mid-load has no loader left but is still in flight,
+      // so it must be treated as pending here too, exactly like the primitive
+      // wrappers. Otherwise the second switch to a loading costume skips the
+      // wait and shows the wrong skin.
+      if (!pending || !(hasLoader(pending) || pending.__lazyInFlight)) {
+        return original.call(self, index);
+      }
+
+      // The costume is deferred: select it immediately (so `currentCostume`,
+      // blocks and the sprite pane are correct) and start loading. The
+      // renderer guard keeps the drawable hidden until the skin exists, then
+      // this re-applies the costume so it appears.
+      var result = original.call(self, index);
+      ensure(state, pending)
+        .then(function () {
+          if (self.currentCostume !== resolved) return;
+          try {
+            original.call(self, resolved);
+          } catch (error) {
+            noop();
+          }
+          if (self.runtime && self.runtime.requestRedraw) {
+            self.runtime.requestRedraw();
+          }
+        })
+        .catch(noop);
+      return result;
+    };
+    proto.setCostume.__lazyWrapped = true;
+  }
+
+  // ── Asset Loading extension ───────────────────────────────────────────────
+  // The extension implementation lives in build/ai/extensions/asset-loading.js
+  // and is inlined into this bundle by tools/patch-lazy-assets.js, so both the
+  // editor and packaged projects run exactly the same blocks.
+  //
+  // Registration must happen *before* deserialization, not after it. A project
+  // that uses these blocks lists `penguinAssetLoading` in its extension ids, and
+  // Runtime#installTargets resolves those ids through
+  // ExtensionManager#isBuiltinExtension while loading. Registering in the
+  // loadProject continuation is too late: the lookup fails first and the load
+  // throws "Unknown extension: penguinAssetLoading".
+  //
+  // The extension cannot self-register either: its `Scratch.extensions` global is
+  // only created while an unsandboxed extension is being loaded, so in a packaged
+  // runtime the check at the bottom of asset-loading.js returns early.
+  function registerBuiltinExtension(state) {
+    var runtime = state.runtime;
+    var vm = (runtime && runtime.vm) || (typeof window !== "undefined" ? window.vm : null);
+    var factory = typeof window !== "undefined" ? window.PenguinAssetLoading : null;
+    if (!vm || !vm.extensionManager || !factory) return false;
+    var manager = vm.extensionManager;
+    try {
+      if (
+        typeof manager.isExtensionLoaded === "function" &&
+        manager.isExtensionLoaded(factory.id)
+      ) {
+        state.extensionRegistered = true;
+        return true;
+      }
+      // addBuiltinExtension only records the constructor; it does not load the
+      // extension or touch the running project. That makes it safe to call
+      // before deserialization, and it is what lets installTargets recognise
+      // the id.
+      manager.addBuiltinExtension(factory.id, function () {
+        return factory.create(runtime);
+      });
+      state.extensionRegistered = true;
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function loadRegisteredExtension(state) {
+    var runtime = state.runtime;
+    var vm = (runtime && runtime.vm) || (typeof window !== "undefined" ? window.vm : null);
+    var factory = typeof window !== "undefined" ? window.PenguinAssetLoading : null;
+    if (!vm || !vm.extensionManager || !factory) return Promise.resolve(false);
+    var manager = vm.extensionManager;
+    try {
+      if (
+        typeof manager.isExtensionLoaded === "function" &&
+        manager.isExtensionLoaded(factory.id)
+      ) {
+        return Promise.resolve(true);
+      }
+      // Loading the id synchronously cannot fail now that it is registered as a
+      // builtin, and it makes the blocks available to the project immediately.
+      if (typeof manager.loadExtensionIdSync === "function") {
+        manager.loadExtensionIdSync(factory.id);
+        return Promise.resolve(true);
+      }
+      return Promise.resolve(manager.loadExtensionURL(factory.id))
+        .then(function () {
+          return true;
+        })
+        .catch(function () {
+          return false;
+        });
+    } catch (error) {
+      return Promise.resolve(false);
+    }
+  }
+
+  // ── Public entry points ───────────────────────────────────────────────────
+
+  function enable(runtime) {
+    if (!runtime) return null;
+    if (runtime.__lazyAssetsState) return runtime.__lazyAssetsState;
+    var state = createState(runtime);
+    runtime.__lazyAssetsState = state;
+    runtime.lazyAssets = {
+      version: VERSION,
+      enabled: true,
+      defer: function (entry, loader) {
+        return defer(state, entry, loader);
+      },
+      ensure: function (entry) {
+        return ensure(state, entry);
+      },
+      whenIdle: function () {
+        return whenIdle(state);
+      },
+      pending: function () {
+        return pendingCount(runtime);
+      },
+      // Registers a callback for when the last deferred asset has been read.
+      // Fires immediately if nothing is deferred. Used to release the project
+      // archive that the single-file HTML build stores assets in.
+      retainSource: function (release) {
+        if (typeof release !== "function") return;
+        if (state.pendingDeferred === 0) {
+          try {
+            release();
+          } catch (error) {
+            noop();
+          }
+          return;
+        }
+        state.releaseSource = release;
+      },
+    };
+    hookPrimitives(state);
+    // Targets do not exist yet at enable() time (that is the point: assets are
+    // deferred during deserialization). The class prototype is installed once
+    // the project has produced its first target.
+    state.hooksRetry = function () {
+      if (state.costumeHooked) return;
+      if (!(runtime.targets || []).length) return;
+      hookSetCostume(state);
+      state.costumeHooked = true;
+    };
+    // The renderer exists as soon as the runtime is set up, well before the
+    // project is deserialized, so guard it immediately.
+    hookRenderer(state);
+    silencePlaceholderWarnings();
+    // Register the builtin here, not after loadProject resolves: the project's
+    // extension ids are resolved during deserialization.
+    registerBuiltinExtension(state);
+    state.hooksRetry();
+    return state;
+  }
+
+  /**
+   * Wraps Scaffolding#loadProject: lazy mode is enabled before deserialization
+   * (that is where assets are enumerated) and only for packaged runtimes.
+   */
+  function install() {
+    // The library is exported as a namespace: window.Scaffolding.Scaffolding.
+    var namespace = window.Scaffolding;
+    var Scaffolding =
+      namespace && typeof namespace.Scaffolding === "function"
+        ? namespace.Scaffolding
+        : namespace;
+    if (!Scaffolding || !Scaffolding.prototype) return false;
+    var prototype = Scaffolding.prototype;
+    if (prototype.__lazyAssetsInstalled) return true;
+    prototype.__lazyAssetsInstalled = true;
+
+    var originalLoad = prototype.loadProject;
+    if (typeof originalLoad !== "function") return true;
+
+    prototype.loadProject = function (data) {
+      var runtime = this.vm && this.vm.runtime;
+      var packaged = Boolean(runtime && runtime.isPackaged);
+      var state = null;
+      if (packaged) {
+        try {
+          state = enable(runtime);
+        } catch (error) {
+          state = null;
+        }
+      }
+      if (!state) return originalLoad.apply(this, arguments);
+
+      // Assert registration once more immediately before deserializing. enable()
+      // already did this, but this wrapper is the last code to run before the
+      // project's extension ids are resolved, so it covers the case where the
+      // runtime was created before this shim installed.
+      registerBuiltinExtension(state);
+
+      var finish = function (value) {
+        try {
+          if (state.hooksRetry) state.hooksRetry();
+        } catch (error) {
+          noop();
+        }
+        try {
+          loadRegisteredExtension(state);
+        } catch (error) {
+          noop();
+        }
+        return value;
+      };
+      var result = originalLoad.call(this, data);
+      // The rejection path matters: a project that uses these blocks used to
+      // fail during deserialization, and without this handler the extension was
+      // never registered at all.
+      return isThenable(result) ? result.then(finish, finish) : finish(result);
+    };
+
+    return true;
+  }
+
+  window.ScaffoldingLazyAssets = {
+    version: VERSION,
+    install: install,
+    enable: enable,
+  };
+
+  install();
+})();
+
+/* ==== asset-loading.js (inlined) ==== */
+/*
+ * Asset Loading extension.
+ *
+ * Packaged projects load costumes and sounds lazily (see
+ * build/packager-app/scaffolding/lazy-assets.js). An asset that has not been
+ * used yet is fetched and decoded the first time something asks for it, which
+ * is normally invisible but can cost a frame. These blocks let a project pay
+ * that cost up front where it matters - for example preloading a sound before
+ * triggering it so playback starts with no delay.
+ *
+ * In the editor nothing is deferred, so the "loaded?" blocks report true and
+ * the preload blocks resolve immediately. Projects therefore behave the same in
+ * both environments.
+ *
+ * Two ways to use it:
+ *  - As a normal extension script (loaded by the editor or a packaged project):
+ *    the global `Scratch` object is present and it self-registers.
+ *  - As a builtin editor extension: the editor calls
+ *    `window.PenguinAssetLoading.create(runtime)` and registers the instance.
+ *
+ * Keep this dependency free: no imports, no build step.
+ */
+(function () {
+  "use strict";
+
+  var EXTENSION_ID = "penguinAssetLoading";
+
+  function createExtension(runtime) {
+    var BlockType = {
+      COMMAND: "command",
+      BOOLEAN: "Boolean",
+      REPORTER: "reporter",
+    };
+    var ArgumentType = { STRING: "string" };
+
+    function runtimeOf() {
+      if (runtime) return runtime;
+      if (typeof Scratch !== "undefined" && Scratch.vm) return Scratch.vm.runtime;
+      return null;
+    }
+
+    // The packaged runtime installs this hook. Its absence means the editor,
+    // where every asset is already loaded.
+    function lazy() {
+      var rt = runtimeOf();
+      return rt && rt.lazyAssets ? rt.lazyAssets : null;
+    }
+
+    function hasLoader(entry) {
+      return Boolean(entry && typeof entry.__lazyLoad === "function");
+    }
+
+    function targetsOf() {
+      var rt = runtimeOf();
+      return (rt && rt.targets) || [];
+    }
+
+    function originals() {
+      return targetsOf().filter(function (target) {
+        return target && target.isOriginal;
+      });
+    }
+
+    function nameOf(value) {
+      if (value === undefined || value === null) return "";
+      return String(value);
+    }
+
+    function findCostume(target, name) {
+      if (!target || typeof target.getCostumes !== "function") return null;
+      var costumes = target.getCostumes() || [];
+      var text = nameOf(name);
+      for (var i = 0; i < costumes.length; i += 1) {
+        if (costumes[i] && String(costumes[i].name) === text) return costumes[i];
+      }
+      var index = Number(text);
+      if (Number.isFinite(index) && index >= 1 && index <= costumes.length) {
+        return costumes[index - 1];
+      }
+      return null;
+    }
+
+    function findSound(target, name) {
+      if (!target || typeof target.getSounds !== "function") return null;
+      var sounds = target.getSounds() || [];
+      var text = nameOf(name);
+      for (var i = 0; i < sounds.length; i += 1) {
+        if (sounds[i] && String(sounds[i].name) === text) return sounds[i];
+      }
+      var index = Number(text);
+      if (Number.isFinite(index) && index >= 1 && index <= sounds.length) {
+        return sounds[index - 1];
+      }
+      return null;
+    }
+
+    function findSprite(name) {
+      var text = nameOf(name);
+      return (
+        originals().filter(function (target) {
+          return target.sprite && String(target.sprite.name) === text;
+        })[0] || null
+      );
+    }
+
+    function entriesOf(target) {
+      var entries = [];
+      if (!target) return entries;
+      if (typeof target.getCostumes === "function") {
+        entries = entries.concat(target.getCostumes() || []);
+      }
+      if (typeof target.getSounds === "function") {
+        entries = entries.concat(target.getSounds() || []);
+      }
+      return entries;
+    }
+
+    function preloadEntry(entry) {
+      if (!entry) return Promise.resolve();
+      var hook = lazy();
+      if (hook && typeof hook.ensure === "function") {
+        return Promise.resolve(hook.ensure(entry)).then(
+          function () {},
+          function () {}
+        );
+      }
+      return Promise.resolve();
+    }
+
+    function preloadTarget(target) {
+      return Promise.all(entriesOf(target).map(preloadEntry));
+    }
+
+    function countPending() {
+      var hook = lazy();
+      if (hook && typeof hook.pending === "function") return hook.pending();
+      var count = 0;
+      originals().forEach(function (target) {
+        entriesOf(target).forEach(function (entry) {
+          // Deferred *or* mid-load: a mid-load asset has no loader left but is
+          // not usable yet, so it still counts as pending.
+          if (hasLoader(entry) || entry.__lazyInFlight) count += 1;
+        });
+      });
+      return count;
+    }
+
+    function currentTarget(util) {
+      if (util && util.target) return util.target;
+      var rt = runtimeOf();
+      if (!rt) return null;
+      if (typeof rt.getEditingTarget === "function") return rt.getEditingTarget();
+      return originals()[0] || null;
+    }
+
+    function costumeNames() {
+      var target = currentTarget();
+      var names = (target && target.getCostumes ? target.getCostumes() : [])
+        .map(function (costume) {
+          return String(costume.name);
+        })
+        .filter(Boolean);
+      return names.length ? names : [""];
+    }
+
+    function soundNames() {
+      var target = currentTarget();
+      var names = (target && target.getSounds ? target.getSounds() : [])
+        .map(function (sound) {
+          return String(sound.name);
+        })
+        .filter(Boolean);
+      return names.length ? names : [""];
+    }
+
+    function spriteNames() {
+      var names = originals()
+        .filter(function (target) {
+          return !target.isStage && target.sprite;
+        })
+        .map(function (target) {
+          return String(target.sprite.name);
+        })
+        .filter(Boolean);
+      return names.length ? names : [""];
+    }
+
+    function Extension() {
+      this.runtime = runtimeOf();
+    }
+
+    Extension.prototype.getInfo = function () {
+      return {
+        id: EXTENSION_ID,
+        name: "Asset Loading",
+        color1: "#4C97FF",
+        color2: "#3373CC",
+        color3: "#2E64AD",
+        blocks: [
+          {
+            opcode: "preloadAll",
+            blockType: BlockType.COMMAND,
+            text: "preload every costume and sound",
+          },
+          {
+            opcode: "preloadCostume",
+            blockType: BlockType.COMMAND,
+            text: "preload costume [NAME]",
+            arguments: {
+              NAME: { type: ArgumentType.STRING, defaultValue: "costume1" },
+            },
+          },
+          {
+            opcode: "preloadSound",
+            blockType: BlockType.COMMAND,
+            text: "preload sound [NAME]",
+            arguments: {
+              NAME: { type: ArgumentType.STRING, defaultValue: "sound1" },
+            },
+          },
+          {
+            opcode: "preloadSprite",
+            blockType: BlockType.COMMAND,
+            text: "preload all assets of [SPRITE]",
+            arguments: {
+              SPRITE: { type: ArgumentType.STRING, defaultValue: "Sprite1" },
+            },
+          },
+          "---",
+          {
+            opcode: "costumeLoaded",
+            blockType: BlockType.BOOLEAN,
+            text: "costume [NAME] loaded?",
+            arguments: {
+              NAME: { type: ArgumentType.STRING, defaultValue: "costume1" },
+            },
+          },
+          {
+            opcode: "soundLoaded",
+            blockType: BlockType.BOOLEAN,
+            text: "sound [NAME] loaded?",
+            arguments: {
+              NAME: { type: ArgumentType.STRING, defaultValue: "sound1" },
+            },
+          },
+          {
+            opcode: "assetsLoading",
+            blockType: BlockType.REPORTER,
+            text: "assets still loading",
+          },
+          {
+            opcode: "allLoaded",
+            blockType: BlockType.BOOLEAN,
+            text: "all assets loaded?",
+          },
+          "---",
+          {
+            opcode: "waitForAssets",
+            blockType: BlockType.COMMAND,
+            text: "wait until all assets are loaded",
+          },
+        ],
+        menus: {
+          COSTUME: { acceptReporters: true, items: costumeNames },
+          SOUND: { acceptReporters: true, items: soundNames },
+          SPRITE: { acceptReporters: true, items: spriteNames },
+        },
+      };
+    };
+
+    Extension.prototype.preloadAll = function () {
+      return Promise.all(originals().map(preloadTarget)).then(function () {});
+    };
+
+    Extension.prototype.preloadCostume = function (args, util) {
+      var target = currentTarget(util);
+      return preloadEntry(findCostume(target, args.NAME));
+    };
+
+    Extension.prototype.preloadSound = function (args, util) {
+      var target = currentTarget(util);
+      return preloadEntry(findSound(target, args.NAME));
+    };
+
+    Extension.prototype.preloadSprite = function (args) {
+      var target = findSprite(args.SPRITE);
+      if (!target) return Promise.resolve();
+      return preloadTarget(target).then(function () {});
+    };
+
+    // An asset that is mid-load has no loader left but is not ready yet, so
+    // "loaded?" must also treat the in-flight record as not-loaded. Otherwise
+    // the block reports true while the asset is still arriving and a script
+    // stops waiting too early.
+    function isLoaded(entry) {
+      return !hasLoader(entry) && !entry.__lazyInFlight;
+    }
+
+    Extension.prototype.costumeLoaded = function (args, util) {
+      var target = currentTarget(util);
+      var entry = findCostume(target, args.NAME);
+      if (!entry) return false;
+      return isLoaded(entry);
+    };
+
+    Extension.prototype.soundLoaded = function (args, util) {
+      var target = currentTarget(util);
+      var entry = findSound(target, args.NAME);
+      if (!entry) return false;
+      return isLoaded(entry);
+    };
+
+    Extension.prototype.assetsLoading = function () {
+      return countPending();
+    };
+
+    Extension.prototype.allLoaded = function () {
+      return countPending() === 0;
+    };
+
+    // Loads everything that is still deferred and resolves once finished. This
+    // is the block to use before a synced sequence (a cutscene, a music-driven
+    // game) where a mid-run hitch would be noticeable.
+    Extension.prototype.waitForAssets = function () {
+      return this.preloadAll();
+    };
+
+    return Extension;
+  }
+
+  // Factory used by the editor to register this as a builtin extension.
+  try {
+    window.PenguinAssetLoading = {
+      id: EXTENSION_ID,
+      create: function (runtime) {
+        var Extension = createExtension(runtime);
+        return new Extension();
+      },
+    };
+  } catch (error) {
+    // Non-browser environment: nothing to expose.
+  }
+
+  // Self-register when loaded as an extension script (packaged project or the
+  // editor's extension manager), but never double-register.
+  if (typeof Scratch === "undefined" || !Scratch.extensions) return;
+  if (typeof Scratch.extensions.register !== "function") return;
+  if (
+    typeof Scratch.extensions.isExtensionLoaded === "function" &&
+    Scratch.extensions.isExtensionLoaded(EXTENSION_ID)
+  ) {
+    return;
+  }
+
+  var Extension = createExtension(null);
+  Scratch.extensions.register(new Extension());
+})();
+
+/* ==== end lazy-assets.js ==== */
+
 //# sourceMappingURL=scaffolding-min.js.map
