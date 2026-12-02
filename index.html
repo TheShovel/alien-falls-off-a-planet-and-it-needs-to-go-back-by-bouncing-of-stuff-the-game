@@ -238,11 +238,6 @@
     <script>
       const getProjectData = (function() {
         const storage = scaffolding.storage;
-        // Readable asset names, md5ext -> path inside the archive. Empty for a
-        // project that did not come from a folder, in which case every lookup
-        // below falls through to the hashed name. Substituted at package time,
-        // because it is only known once the archive has been read.
-        const folderAssetPaths = {};
         
         storage.addWebStore(
           [
@@ -251,11 +246,7 @@
             storage.AssetType.Sound,
             storage.AssetType.Font
           ].filter(i => i),
-          (asset) => {
-            const key = asset.assetId + '.' + asset.dataFormat;
-            const readable = folderAssetPaths[key];
-            return new URL(readable ? './' + readable : './assets/' + key, location).href;
-          }
+          (asset) => new URL('./assets/' + asset.assetId + '.' + asset.dataFormat, location).href
         );
         return () => new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
@@ -284,18 +275,6 @@
     const run = async () => {
       const projectData = await getProjectData();
       await scaffolding.loadProject(projectData);
-      // A folder project keeps each script in its own file. The runtime mounts
-      // one only when its hat first fires; this is the fetch it uses. A script
-      // that cannot be read is left unmounted rather than stopping the game.
-      const lazy = window.ScaffoldingLazyAssets;
-      if (lazy && typeof lazy.enableScripts === 'function' && scaffolding.vm) {
-        lazy.enableScripts(scaffolding.vm.runtime, {
-          readScript: (path) => fetch('./' + path).then((response) => {
-            if (!response.ok) return null;
-            return response.json();
-          }).catch(() => null),
-        });
-      }
       scaffolding.start();
     };
     run().catch(handleError);
